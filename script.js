@@ -19,7 +19,7 @@ const DEFAULT_PA_NAMES = [
   //{ id: 4, name: "中野" },
   { id: 5, name: "長谷川" },
   { id: 6, name: "片山" },
-  { id: 7, name: "王" },
+  { id: 7, name: "王 婧玲" },
   { id: 8, name: "李" },
   { id: 9, name: "穆" },
   { id: 10, name: "張" },
@@ -27,6 +27,9 @@ const DEFAULT_PA_NAMES = [
   { id: 12, name: "鄭" },
   { id: 13, name: "ショーン" },
   { id: 14, name: "AN" },
+  { id: 15, name: "陳" },
+  { id: 16, name: "王 夢"},
+  { id: 17, name: "タズィン"}
 ];
 const LOCAL_STORAGE_KEYS = {
   names: "paShiftNames",
