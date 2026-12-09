@@ -2383,7 +2383,7 @@ function handlePaNameListClick(event) {
 }
 
 async function handlePaNameSave() {
-  if (!paNameChangesPending || !paNameSaveButton) return;
+  if (!paNameChangesPending || !paNameSaveButton || paNameSaveButton.disabled) return;
 
   const nextNames = paNameDrafts
     .map((entry) => ({
@@ -2415,11 +2415,23 @@ async function handlePaNameSave() {
   const originalLabel = paNameSaveButton.textContent;
   paNameSaveButton.disabled = true;
   paNameSaveButton.textContent = "保存中...";
+  if (paNameForm) paNameForm.inert = true;
+  if (paNameList) paNameList.inert = true;
   updatePaNameStatus(
     remoteSyncClient ? "Databaseに保存しています..." : "保存しています..."
   );
 
   try {
+    if (remoteSyncClient) {
+      if (renamedNames.size && remoteHasPendingChanges) await flushRemotePush();
+      await remoteSyncClient.savePaRoster({ names: nextNames, previousNames: paNames });
+      remoteSyncState.lastPush = new Date();
+      setRemoteConnectionStatus(true);
+      updateSyncStatus(
+        `Render に保存しました (${formatTimestamp(remoteSyncState.lastPush)})`
+      );
+    }
+
     if (renamedNames.size) {
       applyPaNameRenames(renamedNames);
     }
@@ -2431,11 +2443,6 @@ async function handlePaNameSave() {
       JSON.stringify(confirmedShiftMap)
     );
     syncStorageCounter("names", paNames);
-
-    if (remoteSyncClient) {
-      remoteHasPendingChanges = true;
-      await flushRemotePush();
-    }
 
     resetPaNameDrafts();
     populateNameSelects();
@@ -2451,30 +2458,24 @@ async function handlePaNameSave() {
     console.error("Failed to save PA names", error);
     setPaNameChangesPending(true);
     updatePaNameStatus(
-      "Databaseへの保存に失敗しました。接続を確認して、もう一度保存してください。",
+      error.status === 409
+        ? error.message
+        : "保存に失敗しました。接続やストレージ設定を確認して、もう一度保存してください。",
       "#b42318"
     );
   } finally {
+    if (paNameForm) paNameForm.inert = false;
+    if (paNameList) paNameList.inert = false;
     paNameSaveButton.textContent = originalLabel;
     paNameSaveButton.disabled = !paNameChangesPending;
   }
 }
 
 function applyPaNameRenames(renamedNames) {
-  const affectedScopes = new Set();
   submissionEntries = submissionEntries.map((entry) => {
     const renamed = renamedNames.get(entry.name);
     if (!renamed) return entry;
-    affectedScopes.add(`${entry.name}|${entry.monthKey}`);
-    affectedScopes.add(`${renamed}|${entry.monthKey}`);
     return { ...entry, name: renamed };
-  });
-  affectedScopes.forEach((scope) => {
-    const separatorIndex = scope.lastIndexOf("|");
-    queueSubmissionSyncScope(
-      scope.slice(0, separatorIndex),
-      scope.slice(separatorIndex + 1)
-    );
   });
 
   confirmedShiftMap = Object.entries(confirmedShiftMap).reduce(
@@ -2582,10 +2583,8 @@ async function flushRemotePush() {
     remotePushTimeoutId = null;
   }
 
-  // A different settings update may already be using the single remote writer.
-  // Wait for it, then send a fresh payload that includes this submission.
+  // Finish the current settings write before flushing any remaining changes.
   while (remotePushInFlight) {
-    remotePushQueued = true;
     await new Promise((resolve) => window.setTimeout(resolve, 50));
   }
 
@@ -2594,7 +2593,7 @@ async function flushRemotePush() {
     remotePushTimeoutId = null;
   }
   remotePushQueued = false;
-  await pushRemoteData();
+  if (remoteHasPendingChanges) await pushRemoteData();
 }
 
 async function pushRemoteData() {
@@ -2638,6 +2637,7 @@ async function pushRemoteData() {
 
 function collectLocalDataset() {
   return {
+    // Older API deployments still expect this field. Current APIs ignore it.
     names: paNames,
     specialDays: specialDayEntries,
     submissions: submissionEntries,
@@ -2813,7 +2813,9 @@ function createRemoteSyncClient() {
         } catch (error) {
           // Keep the plain-text response when it is not JSON.
         }
-        throw new Error(message || response.statusText || "Request failed");
+        const error = new Error(message || response.statusText || "Request failed");
+        error.status = response.status;
+        throw error;
       }
       if (response.status === 204) {
         return null;
@@ -2832,6 +2834,13 @@ function createRemoteSyncClient() {
       return request("/api/data", {
         method: "POST",
         body: JSON.stringify(payload),
+      });
+    },
+    async savePaRoster(payload) {
+      return request("/api/pa-roster", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+        timeoutMs: submissionTimeout,
       });
     },
     async submitSubmission(payload) {
