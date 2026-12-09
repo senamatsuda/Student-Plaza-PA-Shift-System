@@ -12,7 +12,6 @@ const ADMIN_DELETE_CONFIG = {
   submissions: { columnName: "id" },
   confirmed_shifts: { columnName: "id" },
   special_days: { columnName: "id" },
-  names: { columnName: "id" },
   workday_availability: { columnName: "date" },
 };
 
@@ -60,6 +59,35 @@ app.post("/api/data", async (req, res, next) => {
     next(error);
   }
 });
+
+app.put("/api/pa-roster", async (req, res, next) => {
+  const { names, previousNames } = req.body || {};
+  if (!isPaRoster(names) || !isPaRoster(previousNames)) {
+    return res.status(400).json({ error: "名簿のデータ形式が正しくありません。" });
+  }
+
+  try {
+    const rosterRows = (rows) => rows.map(({ id, name, is_active }) => ({ id, name, is_active }));
+    await storage.savePaRoster({
+      names: rosterRows(names),
+      previousNames: rosterRows(previousNames),
+    });
+    res.status(204).end();
+  } catch (error) {
+    next(error);
+  }
+});
+
+function isPaRoster(rows) {
+  return Array.isArray(rows) &&
+    rows.every((row) =>
+      Number.isSafeInteger(row?.id) && row.id > 0 &&
+      typeof row.name === "string" && row.name.length > 0 &&
+      row.name === row.name.trim() && typeof row.is_active === "boolean"
+    ) &&
+    new Set(rows.map((row) => row.id)).size === rows.length &&
+    new Set(rows.map((row) => row.name)).size === rows.length;
+}
 
 app.post("/api/submissions", async (req, res, next) => {
   let submission;

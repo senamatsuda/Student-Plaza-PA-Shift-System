@@ -15,6 +15,7 @@ if (!supabaseUrl || !supabaseKey) {
 }
 
 const supabase = createClient(supabaseUrl, supabaseKey);
+let paRosterWrite = Promise.resolve();
 
 /**
  * Supabaseからデータを読み込み、既存のペイロード形式に整形して返します。
@@ -70,13 +71,12 @@ async function read() {
 /**
  * ペイロードの内容をSupabaseの各テーブルに反映します。
  * 既存データとの差分のみを反映し、全削除を避けることで不要な書き込みを減らします。
- * @param {{names: Array, specialDays: Array, submissions: Array, submissionSyncScopes?: Array, confirmedShifts: Object, workdayAvailability: Array}} payload
+ * @param {{specialDays: Array, submissions: Array, submissionSyncScopes?: Array, confirmedShifts: Object, workdayAvailability: Array}} payload
  * @returns {Promise<void>}
  */
 async function write(payload) {
     console.log('Writing data to Supabase...');
     const {
-        names,
         specialDays,
         submissions,
         submissionSyncScopes,
@@ -87,7 +87,6 @@ async function write(payload) {
     try {
         const normalizedSubmissions = normalizeSubmissionsForInsert(submissions);
         const normalizedSpecialDays = normalizeListWithIds(specialDays);
-        const normalizedNames = normalizeListWithIds(names);
         const confirmedShiftRows = serializeConfirmedShifts(confirmedShifts || {});
         const normalizedWorkdayAvailability = normalizeWorkdayAvailability(workdayAvailability);
 
@@ -95,13 +94,11 @@ async function write(payload) {
             { data: currentSubmissions, error: fetchSubmissionsError },
             { data: currentConfirmedShifts, error: fetchConfirmedError },
             { data: currentSpecialDays, error: fetchSpecialDaysError },
-            { data: currentNames, error: fetchNamesError },
             { data: currentWorkdayAvailability, error: fetchWorkdayAvailabilityError }
         ] = await Promise.all([
             fetchAllRows(supabase, 'submissions'),
             fetchAllRows(supabase, 'confirmed_shifts'),
             fetchAllRows(supabase, 'special_days'),
-            fetchAllRows(supabase, 'names'),
             fetchAllRows(supabase, 'workday_availability', { orderColumn: 'date' })
         ]);
 
@@ -109,7 +106,6 @@ async function write(payload) {
             fetchSubmissionsError ||
             fetchConfirmedError ||
             fetchSpecialDaysError ||
-            fetchNamesError ||
             fetchWorkdayAvailabilityError
         ) {
             console.error(
@@ -117,7 +113,6 @@ async function write(payload) {
                 fetchSubmissionsError ||
                 fetchConfirmedError ||
                 fetchSpecialDaysError ||
-                fetchNamesError ||
                 fetchWorkdayAvailabilityError
             );
             throw new Error('Failed to fetch existing data before diff sync.');
@@ -147,17 +142,6 @@ async function write(payload) {
             compareKeys: ['date', 'note']
         });
 
-        await syncTableWithDiff({
-            tableName: 'names',
-            nextRows: normalizedNames,
-            currentRows: currentNames || [],
-            keyFn: (row) => row.id,
-            compareKeys: ['name', 'is_active'],
-            // The PA editor sends the complete roster only when its explicit
-            // save button is pressed, so missing rows are intentional deletes.
-            deleteMissingRows: true
-        });
-
         await syncWorkdayAvailabilityWithDiff({
             nextRows: normalizedWorkdayAvailability,
             currentRows: currentWorkdayAvailability || []
@@ -169,6 +153,100 @@ async function write(payload) {
         console.error('Error during Supabase write operation:', error.message);
         throw new Error('Database write failed.');
     }
+}
+
+function savePaRoster({ names, previousNames }) {
+    // Compare and write one roster at a time on this API instance.
+    const save = paRosterWrite.then(async () => {
+        const { data: currentNames, error } = await fetchAllRows(supabase, 'names');
+        if (error) throw error;
+
+        const currentById = new Map(currentNames.map((row) => [row.id, row]));
+        const matchesCurrent = (rows) => rows.length === currentById.size && rows.every((row) => {
+            const current = currentById.get(row.id);
+            return current && current.name === row.name &&
+                (current.is_active !== false) === row.is_active;
+        });
+        if (matchesCurrent(names)) return;
+        if (!matchesCurrent(previousNames)) {
+            const conflict = new Error('画面を開いたあとに名簿が変更されました。ページを再読み込みしてから編集してください。');
+            conflict.statusCode = 409;
+            throw conflict;
+        }
+
+        const renames = new Map();
+        names.forEach((row) => {
+            const current = currentById.get(row.id);
+            if (current && current.name !== row.name) {
+                renames.set(current.name, row.name);
+            }
+        });
+        if (renames.size) {
+            await renamePaShiftHistory(renames);
+        }
+
+        const { rowsToUpsert, idsToDelete } = computeDiff({
+            nextRows: names,
+            currentRows: currentNames,
+            keyFn: (row) => row.id,
+            compareKeys: ['name', 'is_active']
+        });
+        if (rowsToUpsert.length) {
+            await syncRowsById({ tableName: 'names', rows: rowsToUpsert });
+        }
+        if (idsToDelete.length) {
+            await deleteRowsByColumn({ tableName: 'names', columnName: 'id', values: idsToDelete });
+        }
+    });
+    paRosterWrite = save.catch(() => {});
+    return save;
+}
+
+async function renamePaShiftHistory(renames) {
+    const [submissions, confirmed] = await Promise.all([
+        fetchAllRows(supabase, 'submissions'),
+        fetchAllRows(supabase, 'confirmed_shifts')
+    ]);
+    if (submissions.error) throw submissions.error;
+    if (confirmed.error) throw confirmed.error;
+
+    const rowsToRename = normalizeSubmissionsForClient(submissions.data)
+        .filter((row) => renames.has(row.name));
+    const knownSubmissionKeys = new Set(submissions.data.map(buildSubmissionNaturalKey));
+    const renamedSubmissions = rowsToRename.map((row) => ({
+        ...row,
+        name: renames.get(row.name)
+    }));
+    if (renamedSubmissions.some((row) => knownSubmissionKeys.has(buildSubmissionNaturalKey(row)))) {
+        const conflict = new Error('変更先の名前に同じ日の提出があります。別の名前を指定してください。');
+        conflict.statusCode = 409;
+        throw conflict;
+    }
+
+    const renamedConfirmed = confirmed.data
+        .filter((row) => renames.has(row.name))
+        .map((row) => {
+            const name = renames.get(row.name);
+            const renameLabel = (label) => {
+                if (label === row.name) return name;
+                if (typeof label === 'string' && label.startsWith(`${row.name}(`)) {
+                    return name + label.slice(row.name.length);
+                }
+                return label;
+            };
+            const meta = decodeConfirmedShiftNote(row.note);
+            const note = meta
+                ? encodeConfirmedShiftNote({
+                    slotLabels: Object.fromEntries(Object.entries(meta.slots)
+                        .map(([slot, label]) => [slot, renameLabel(label)]))
+                })
+                : renameLabel(row.note);
+            return { ...row, name, note };
+        });
+
+    // Updating by ID preserves submissions made after the editor was opened.
+    await syncRowsById({ tableName: 'submissions', rows: renamedSubmissions });
+    await syncRowsById({ tableName: 'confirmed_shifts', rows: renamedConfirmed });
 }
 
 /**
@@ -912,6 +990,7 @@ export function createStorage(dataFilePath) {
     return {
         read,
         write,
+        savePaRoster,
         replaceSubmissions,
         deleteRowsByColumn
     };

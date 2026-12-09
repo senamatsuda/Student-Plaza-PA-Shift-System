@@ -238,7 +238,7 @@ rm ~/Library/LaunchAgents/com.studentplaza.pa-shift.backup.plist
 
 ### 5. 復元する
 
-保存された JSON は `/api/data` と同じ payload 形式です。復元時は対象の JSON を `POST /api/data` に送れば同形式で戻せます。
+保存された JSON は `/api/data` と同じ形式です。名簿は `POST /api/data` で更新されないため、バックアップの `names` を確認し、必要な変更をサイトの「Admin › PA編集」で保存してください。その他のデータの復元には `POST /api/data` を使えます。
 
 例:
 
